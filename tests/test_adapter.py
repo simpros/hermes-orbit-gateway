@@ -514,6 +514,90 @@ async def test_send_failure_is_reported_not_raised(adapter, fake_api):
     assert "no access" in (result.error or "")
 
 
+async def test_edit_message_patches_the_existing_message(adapter, fake_api):
+    adapter.api = fake_api()
+    result = await adapter.edit_message("conv-1", "0190-heartbeat", "Working — 6 min")
+    assert result.success and result.message_id == "0190-heartbeat"
+    assert adapter.api.edits == [{"message_id": "0190-heartbeat", "body": "Working — 6 min"}]
+    # An edit never posts a new message: that is the whole point of the heartbeat lane.
+    assert adapter.api.sent_messages() == []
+
+
+async def test_edit_failure_asks_the_caller_to_send_anew(adapter, fake_api):
+    adapter.api = fake_api(error_status=404, error_detail="gone")
+    result = await adapter.edit_message("conv-1", "0190-heartbeat", "Working — 6 min")
+    assert not result.success
+    assert "gone" in (result.error or "")
+
+
+async def test_edit_refuses_an_empty_body(adapter, fake_api):
+    adapter.api = fake_api()
+    result = await adapter.edit_message("conv-1", "0190-heartbeat", "   ")
+    assert not result.success
+    assert adapter.api.edits == []
+
+
+async def test_edit_refuses_a_body_over_the_orbit_cap(adapter, fake_api):
+    adapter.api = fake_api()
+    result = await adapter.edit_message("conv-1", "0190-heartbeat", "x" * 4001)
+    assert not result.success
+    assert adapter.api.edits == []
+
+
+# ── live frames ─────────────────────────────────────────────────────────────
+
+
+def live_frame(event_type: str, payload: dict) -> str:
+    return json.dumps({
+        "seq": 7,
+        "topic": "chat",
+        "event": {"type": event_type, "message": payload},
+    })
+
+
+async def test_a_root_republished_by_its_thread_summary_is_not_inbound(adapter):
+    events = capture(adapter)
+    adapter._conversations = {"conv-1": conversation()}
+    root = message(message_id="0190-root", body="<@bot-user> kickoff")
+    await adapter._handle_live_frame(live_frame("message.created", root))
+    assert len(events) == 1
+
+    # Orbit re-publishes the root whenever a reply lands: same body, moved summary.
+    bumped = dict(root, reply_count=2, last_reply_at="2026-11-04T10:04:00.000Z")
+    await adapter._handle_live_frame(live_frame("message.updated", bumped))
+    assert len(events) == 1
+
+
+async def test_an_edited_message_with_new_text_is_inbound(adapter):
+    events = capture(adapter)
+    adapter._conversations = {"conv-1": conversation()}
+    root = message(message_id="0190-root", body="<@bot-user> kickoff KARO-224")
+    await adapter._handle_live_frame(live_frame("message.created", root))
+    edited = dict(root, body="<@bot-user> kickoff KARO-225")
+    await adapter._handle_live_frame(live_frame("message.updated", edited))
+    assert [event.text for event in events] == ["kickoff KARO-224", "kickoff KARO-225"]
+
+
+async def test_a_replayed_created_frame_after_the_dedup_window_is_dropped(adapter):
+    events = capture(adapter)
+    adapter._conversations = {"conv-1": conversation()}
+    root = message(message_id="0190-root", body="<@bot-user> kickoff")
+    await adapter._handle_live_frame(live_frame("message.created", root))
+    # The id-based deduplicator forgets after its TTL; the id itself must still not replay.
+    adapter._dedup = adapter._dedup.__class__(ttl_seconds=0)
+    await adapter._handle_live_frame(live_frame("message.created", root))
+    assert len(events) == 1
+
+
+async def test_an_update_for_a_message_never_delivered_is_dropped(adapter):
+    events = capture(adapter)
+    adapter._conversations = {"conv-1": conversation()}
+    stale = message(message_id="0190-old", body="<@bot-user> history")
+    stale["reply_count"] = 4
+    await adapter._handle_live_frame(live_frame("message.updated", stale))
+    assert events == []
+
+
 # ── plugin hooks ────────────────────────────────────────────────────────────
 
 

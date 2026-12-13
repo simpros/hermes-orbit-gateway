@@ -103,6 +103,7 @@ def fake_api(orbit):
             self.error_status = error_status
             self.error_detail = error_detail
             self.sent: list[dict] = []
+            self.edits: list[dict] = []
 
         async def send_message(self, conversation_id, body, **kwargs):
             if self.error_status:
@@ -112,6 +113,15 @@ def fake_api(orbit):
                 )
             self.sent.append({"conversation_id": conversation_id, "body": body, **kwargs})
             return dict(self.result.get("result") or {})
+
+        async def edit_message(self, message_id, body):
+            if self.error_status:
+                raise orbit.OrbitAPIError(
+                    f"Orbit PATCH messages -> {self.error_status}: {self.error_detail}",
+                    status=self.error_status,
+                )
+            self.edits.append({"message_id": message_id, "body": body})
+            return {"id": message_id, "body": body, "edited_at": "2026-12-13T15:00:00.000Z"}
 
         async def upload_file(self, path, *, mime_type=""):
             return {"id": "file-1", "file_name": Path(path).name}

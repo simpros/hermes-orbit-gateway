@@ -65,6 +65,8 @@ DEFAULT_POLL_INTERVAL = 3.0
 CONVERSATION_REFRESH_SECONDS = 30.0
 MAX_WATCHED_THREADS = 200
 MAX_POLL_PAGE = 100
+# Ids remembered for "already handed to the gateway" (bounded; ids are UUIDv7).
+MAX_REMEMBERED_MESSAGES = 2000
 # Secure instances name the session cookie ``__Host-``-prefixed; a loopback
 # development server uses an insecure name so plain HTTP works.
 SECURE_COOKIE_NAME = "__Host-orbit_session"
@@ -420,6 +422,14 @@ class OrbitAPI:
         )
         return dict((data or {}).get("result") or {})
 
+    async def edit_message(self, message_id: str, body: str) -> dict:
+        """Rewrite a message body in place (``PATCH .../chat/messages/{id}``)."""
+        data = await self._request(
+            "PATCH", self._path(f"/messages/{message_id}"),
+            json_body={"body": body}, expect=(200,),
+        )
+        return dict((data or {}).get("result") or {})
+
     async def upload_file(self, path: str, *, mime_type: str = "") -> dict:
         file_path = Path(path)
         if not file_path.is_file():
@@ -552,6 +562,11 @@ class OrbitAdapter(BasePlatformAdapter):
         self._active_threads: set[str] = set()
         # Threads the bot has itself replied in: replies there address it implicitly.
         self._bot_threads: set[str] = set()
+        # message id -> body last handed to the gateway. Orbit republishes a thread
+        # root as ``message.updated`` whenever its reply summary moves (and replays
+        # live frames after a reconnect), so an id is inbound only once and a later
+        # frame is news only when the body actually changed.
+        self._dispatched_bodies: dict[str, str] = {}
         self._dedup = MessageDeduplicator()
         self._poll_task: asyncio.Task | None = None
         self._live_task: asyncio.Task | None = None
@@ -731,6 +746,33 @@ class OrbitAdapter(BasePlatformAdapter):
             message_id=sent[-1] if sent else None,
             continuation_message_ids=tuple(sent[:-1]),
         )
+
+    async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False
+    ) -> SendResult:
+        """Rewrite a message the bot already sent (heartbeats, progress bubbles, edits).
+
+        Orbit supports in-place edits (``PATCH .../chat/messages/{id}``), so a caller
+        that keeps a message id — the long-running heartbeat, the turn progress bubble —
+        updates one bubble instead of posting a new one every few minutes. A refused
+        edit answers ``success=False`` and the caller posts a fresh message instead.
+        """
+        text = (content or "").strip()
+        if not text:
+            return SendResult(success=False, error="Refusing to edit a message to an empty body")
+        if len(text) > MAX_BODY_CHARS:
+            return SendResult(success=False, error="Edited body exceeds Orbit's 4000-character limit")
+        try:
+            message = await self.api.edit_message(str(message_id), text)
+        except OrbitAPIError as exc:
+            logger.debug("Orbit: edit of %s failed: %s", message_id, exc)
+            return SendResult(
+                success=False,
+                error=str(exc),
+                error_kind=classify_send_error(None, str(exc)),
+                retryable=exc.status in (None, 429) or (exc.status or 0) >= 500,
+            )
+        return SendResult(success=True, message_id=str(message.get("id") or message_id))
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Orbit typing is a live-socket frame; silently skipped without a socket."""
@@ -984,13 +1026,14 @@ class OrbitAdapter(BasePlatformAdapter):
         author_id = str(message.get("author_id") or "")
         if not author_id or author_id == self._self_id:
             return
-        if self._dedup.is_duplicate(message_id):
+        body = str(message.get("body") or "")
+        # Keyed on the body too: an identical redelivery is a duplicate, an edit is news.
+        if self._dedup.is_duplicate(f"{message_id}\x00{body}"):
             return
 
         conversation_id = str(message.get("conversation_id") or conversation.get("id") or "")
         thread_root = str(message.get("thread_root_id") or "") or None
         is_dm = self._conversation_type(conversation) == "dm"
-        body = str(message.get("body") or "")
         text = body.strip()
 
         attachments = message.get("attachments") or []
@@ -1058,7 +1101,14 @@ class OrbitAdapter(BasePlatformAdapter):
             message_id, conversation_id,
             f" thread {thread_root}" if thread_root else "", author_id,
         )
+        self._remember_dispatched(message_id, body)
         await self.handle_message(event)
+
+    def _remember_dispatched(self, message_id: str, body: str) -> None:
+        """Record the body this id was delivered with (``_handle_live_frame`` compares it)."""
+        self._dispatched_bodies[message_id] = body
+        while len(self._dispatched_bodies) > MAX_REMEMBERED_MESSAGES:
+            self._dispatched_bodies.pop(next(iter(self._dispatched_bodies)), None)
 
     def _addressing(
         self, text: str, message: dict, thread_root: str | None, is_dm: bool
@@ -1176,9 +1226,24 @@ class OrbitAdapter(BasePlatformAdapter):
         if frame.get("topic") != "chat":
             return
         event = frame.get("event") or {}
-        if event.get("type") not in ("message.created", "message.updated"):
+        event_type = event.get("type")
+        if event_type not in ("message.created", "message.updated"):
             return
         message = event.get("message") or {}
+        message_id = str(message.get("id") or "")
+        if message_id:
+            body = str(message.get("body") or "")
+            previous = self._dispatched_bodies.get(message_id)
+            if event_type == "message.created":
+                # A replayed frame (socket reconnect, epoch change) is not a new message.
+                if previous is not None:
+                    return
+            elif previous is None or previous == body:
+                # An update whose body did not change is not inbound traffic: Orbit
+                # republishes a thread root every time its reply summary moves
+                # (reply_count/last_reply_at), which used to arrive as a phantom
+                # "user" turn and answer with a busy/redirect notice.
+                return
         conversation_id = str(message.get("conversation_id") or "")
         conversation = self._conversations.get(conversation_id)
         if conversation is None:
