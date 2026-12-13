@@ -147,7 +147,11 @@ gateway:
   rename has no Orbit equivalent, so none is attempted.
 - Thread replies in threads the bot neither follows nor was mentioned in are discovered by a
   periodic head scan (every ~30 s), not instantly.
-- No reaction, edit or delete surface yet — text, threads, DMs and file uploads only.
+- No reaction or delete surface yet — text (including message edits), threads, DMs and file
+  uploads only.
+- Edits go through `PATCH .../chat/messages/{id}`: the heartbeat and progress bubbles update one
+  message in place instead of posting a new one, and an Orbit `message.updated` frame whose body
+  did not change (a thread root republished because its reply summary moved) is not inbound.
 - History is not replayed on startup: the adapter starts at the current head of each conversation.
 
 ## Development
