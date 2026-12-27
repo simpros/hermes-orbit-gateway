@@ -17,12 +17,10 @@ WS = "ws-1"
 class Recorder:
     """A fake Orbit server built on ``httpx.MockTransport``.
 
-    ``routes`` maps ``(method, path-prefix)`` to either a response factory or a
-    list of responses consumed in order (the last one repeats).
+    ``routes`` maps ``(method, path-prefix)`` to a response factory or a response.
     """
 
     def __init__(self, orbit, routes=None):
-        self.orbit = orbit
         self.requests: list[httpx.Request] = []
         self.phases: list[dict] = []
         # Every fake server signs in unless a test overrides the login route.
@@ -55,10 +53,6 @@ class Recorder:
         response = self._route(request.method, path)
         if callable(response):
             return response(request)
-        if isinstance(response, list):
-            if len(response) > 1:
-                return response.pop(0)
-            return response[0]
         return response
 
     def _route(self, method: str, path: str) -> object:
@@ -303,7 +297,6 @@ async def test_upload_file_posts_multipart(orbit, tmp_path):
 
 async def test_channel_mention_opens_a_thread_rooted_at_the_inbound_message(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="<@bot-user> what is the deploy status?"), conversation())
 
     assert len(events) == 1
@@ -321,7 +314,6 @@ async def test_channel_mention_opens_a_thread_rooted_at_the_inbound_message(adap
 async def test_no_thread_channel_answers_inline(adapter):
     adapter.no_thread_channels = {"conv-1"}
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="<@bot-user> keep it here"), conversation())
 
     assert len(events) == 1
@@ -334,7 +326,6 @@ async def test_no_thread_channel_answers_inline(adapter):
 async def test_auto_thread_can_be_disabled(adapter):
     adapter.auto_thread = False
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="<@bot-user> inline please"), conversation())
 
     assert len(events) == 1
@@ -346,7 +337,6 @@ async def test_auto_thread_can_be_disabled(adapter):
 
 async def test_auto_thread_name_caps_the_root_text_at_80_chars(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="<@bot-user> " + "x" * 120), conversation())
 
     assert len(events[0].source.auto_thread_initial_name) == 80
@@ -354,21 +344,18 @@ async def test_auto_thread_name_caps_the_root_text_at_80_chars(adapter):
 
 async def test_channel_message_without_mention_is_ignored(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="lunch at noon"), conversation())
     assert events == []
 
 
 async def test_at_name_alias_addresses_the_bot(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="@hermes: summarise #12"), conversation())
     assert [e.text for e in events] == ["summarise #12"]
 
 
 async def test_reply_to_bot_counts_as_addressed(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="and then?", reply_to_author="bot-user"), conversation())
     assert len(events) == 1
     assert events[0].reply_to_is_own_message is True
@@ -377,7 +364,6 @@ async def test_reply_to_bot_counts_as_addressed(adapter):
 async def test_dm_needs_no_mention(adapter):
     events = capture(adapter)
     dm = conversation("dm-1", kind="dm", name="")
-    adapter._conversations = {"dm-1": dm}
     await adapter._dispatch(message(body="ping", conversation="dm-1"), dm)
 
     assert len(events) == 1
@@ -388,7 +374,6 @@ async def test_dm_needs_no_mention(adapter):
 
 async def test_thread_reply_keeps_thread_context(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     adapter._bot_threads.add("root-1")
     reply = message(body="follow-up detail", thread_root="root-1", message_id="0190-m2")
     await adapter._dispatch(reply, conversation())
@@ -400,31 +385,20 @@ async def test_thread_reply_keeps_thread_context(adapter):
     assert event.source.chat_id == "conv-1"
 
 
-async def test_thread_followed_by_bot_needs_no_mention(adapter):
-    events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
-    adapter._bot_threads.add("root-1")
-    await adapter._dispatch(message(body="plain thread chat", thread_root="root-1"), conversation())
-    assert len(events) == 1
-
-
 async def test_unknown_thread_requires_mention(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="plain thread chat", thread_root="root-9"), conversation())
     assert events == []
 
 
 async def test_own_messages_are_skipped(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     await adapter._dispatch(message(body="<@bot-user> hi", author="bot-user"), conversation())
     assert events == []
 
 
 async def test_duplicate_delivery_is_deduplicated(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     payload = message(body="<@bot-user> once")
     await adapter._dispatch(payload, conversation())
     await adapter._dispatch(payload, conversation())
@@ -433,7 +407,6 @@ async def test_duplicate_delivery_is_deduplicated(adapter):
 
 async def test_deleted_and_system_messages_are_skipped(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     deleted = message(body="<@bot-user> gone")
     deleted["deleted"] = True
     system = message(message_id="0190-sys", body="<@bot-user> joined")
@@ -445,7 +418,6 @@ async def test_deleted_and_system_messages_are_skipped(adapter):
 
 async def test_attachment_only_message_keeps_a_placeholder(adapter):
     events = capture(adapter)
-    adapter._conversations = {"conv-1": conversation()}
     payload = message(body="", conversation="dm-1")
     payload["attachments"] = [{"id": "f1", "file_name": "spec.pdf"}]
     dm = conversation("dm-1", kind="dm", name="")
