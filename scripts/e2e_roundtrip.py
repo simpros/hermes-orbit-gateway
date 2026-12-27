@@ -214,7 +214,7 @@ async def main() -> int:
             f"{root_reply['message_id']} in thread {root['id']}",
         )
         # The peer now opens a thread on the ROOT (the thread the bot already answers in).
-        follow = await peer.send_message(
+        await peer.send_message(
             conversation_id, f"<@{adapter._self_id}> thread follow-up {root_token}",
             thread_root_id=root["id"],
         )
@@ -242,7 +242,6 @@ async def main() -> int:
         )
         second_reply = await reply_for(second)
         check("thread follow without mention", second_reply["success"], f"msg {second_reply['message_id']}")
-        _ = root_event, follow
 
         # ── 3. DM round-trip ────────────────────────────────────────────────
         dm = await peer.open_dm([adapter._self_id])

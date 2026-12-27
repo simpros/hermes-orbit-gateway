@@ -123,21 +123,6 @@ def fake_api(orbit):
             self.edits.append({"message_id": message_id, "body": body})
             return {"id": message_id, "body": body, "edited_at": "2026-12-13T15:00:00.000Z"}
 
-        async def upload_file(self, path, *, mime_type=""):
-            return {"id": "file-1", "file_name": Path(path).name}
-
-        async def login(self):
-            return None
-
-        async def me(self):
-            return {"id": "bot-user", "display_name": "Hermes Bot"}
-
-        async def list_conversations(self):
-            return []
-
-        async def list_members(self, *, limit=200):
-            return []
-
         def sent_messages(self) -> list[dict]:
             return self.sent
 

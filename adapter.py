@@ -67,10 +67,6 @@ MAX_WATCHED_THREADS = 200
 MAX_POLL_PAGE = 100
 # Ids remembered for "already handed to the gateway" (bounded; ids are UUIDv7).
 MAX_REMEMBERED_MESSAGES = 2000
-# Secure instances name the session cookie ``__Host-``-prefixed; a loopback
-# development server uses an insecure name so plain HTTP works.
-SECURE_COOKIE_NAME = "__Host-orbit_session"
-DEV_COOKIE_NAME = "orbit_session_dev"
 _TRUTHY = {"1", "true", "yes", "on"}
 _USER_AGENT = "hermes-orbit-gateway/0.1 (+https://github.com/simpros/hermes-orbit-gateway)"
 
@@ -112,11 +108,6 @@ def _origin_of(base_url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _is_loopback(base_url: str) -> bool:
-    host = (urlsplit(base_url).hostname or "").lower()
-    return host in {"localhost", "127.0.0.1", "::1", "[::1]"}
-
-
 def _ws_url(base_url: str, workspace_id: str) -> str:
     parts = urlsplit(base_url)
     scheme = "wss" if parts.scheme == "https" else "ws"
@@ -126,10 +117,6 @@ def _ws_url(base_url: str, workspace_id: str) -> str:
 
 def _parse_timestamp(value: Any) -> datetime:
     """Orbit timestamps are ISO-8601 strings with millisecond precision."""
-    if isinstance(value, (int, float)):
-        with contextlib.suppress(ValueError, OSError):
-            return datetime.fromtimestamp(float(value) / 1000.0, tz=UTC)
-        return datetime.now()
     if isinstance(value, str) and value.strip():
         raw = value.strip().replace("Z", "+00:00")
         with contextlib.suppress(ValueError):
@@ -164,14 +151,9 @@ def _root_signature(root: dict) -> tuple:
 class OrbitAPIError(RuntimeError):
     """A non-2xx response (or an unusable body) from the Orbit API."""
 
-    def __init__(self, message: str, *, status: int | None = None, code: str = ""):
+    def __init__(self, message: str, *, status: int | None = None):
         super().__init__(message)
         self.status = status
-        self.code = code
-
-    @property
-    def unauthorized(self) -> bool:
-        return self.status == 401
 
 
 class OrbitAuthError(OrbitAPIError):
@@ -205,7 +187,6 @@ class OrbitAPI:
         self.origin = _origin_of(self.base_url)
         name, token = _split_cookie(session_cookie)
         self._cookie_name = (cookie_name or name or "").strip()
-        self._seeded_token = token
         self._cookie = ""
         self._bearer = ""
         if token:
@@ -286,7 +267,6 @@ class OrbitAPI:
             pairs = [c.split(";", 1)[0].strip() for c in cookies if c.split(";", 1)[0].strip()]
             if pairs:
                 self._cookie = "; ".join(pairs)
-                self._cookie_name = pairs[0].split("=", 1)[0]
                 self._bearer = ""
             else:
                 payload = _json_payload(response)
@@ -296,7 +276,6 @@ class OrbitAPI:
                 self._bearer = token
                 self._cookie = ""
             self._has_session = True
-            self._seeded_token = ""
             logger.info("Orbit: signed in as %s", self.email)
 
     async def _request(
@@ -324,17 +303,11 @@ class OrbitAPI:
                 self._has_session = False
                 with contextlib.suppress(OrbitAPIError):
                     await self.login(force=True)
-                if not (self._cookie or self._bearer):
-                    raise OrbitAuthError(
-                        f"Orbit {method} {path}: session rejected and no credentials to renew it",
-                        status=401,
-                    )
                 continue
             if response.status_code not in expect:
                 raise OrbitAPIError(
                     f"Orbit {method} {path} -> {response.status_code}: {_problem_detail(response)}",
                     status=response.status_code,
-                    code=_problem_code(response),
                 )
             if response.status_code == 204 or not response.content:
                 return {}
@@ -360,14 +333,11 @@ class OrbitAPI:
         return data if isinstance(data, list) else []
 
     async def list_messages(
-        self, conversation_id: str, *, after: str | None = None,
-        before: str | None = None, limit: int = 50,
+        self, conversation_id: str, *, after: str | None = None, limit: int = 50,
     ) -> list[dict]:
         params: dict[str, Any] = {"limit": max(1, min(limit, MAX_POLL_PAGE))}
         if after:
             params["after"] = after
-        elif before:
-            params["before"] = before
         data = await self._request(
             "GET", self._path(f"/conversations/{conversation_id}/messages"),
             params=params, expect=(200,),
@@ -403,14 +373,12 @@ class OrbitAPI:
         thread_root_id: str | None = None,
         reply_to_id: str | None = None,
         file_ids: list[str] | None = None,
-        nonce: str | None = None,
-        also_in_channel: bool = False,
     ) -> dict:
         payload: dict[str, Any] = {
             "body": body,
-            "nonce": nonce or uuid.uuid4().hex,
+            "nonce": uuid.uuid4().hex,
             "file_ids": list(file_ids or []),
-            "also_in_channel": bool(also_in_channel),
+            "also_in_channel": False,
         }
         if thread_root_id:
             payload["thread_root_id"] = thread_root_id
@@ -476,18 +444,26 @@ def _json_payload(response: httpx.Response) -> Any:
     return {}
 
 
-def _problem_code(response: httpx.Response) -> str:
-    with contextlib.suppress(ValueError):
-        return str(response.json().get("code") or "")
-    return ""
-
-
 def _problem_detail(response: httpx.Response) -> str:
     with contextlib.suppress(ValueError):
         payload = response.json()
         if isinstance(payload, dict):
             return str(payload.get("detail") or payload.get("title") or payload)
     return (response.text or "").strip()[:300] or "no detail"
+
+
+def _api_from_extra(extra: dict, base_url: str, workspace_id: str) -> OrbitAPI:
+    """Build an ``OrbitAPI`` from the platform's extra/env settings."""
+    return OrbitAPI(
+        base_url,
+        workspace_id,
+        email=str(extra_or_secret(extra, "email", "ORBIT_EMAIL", "")).strip(),
+        password=str(extra_or_secret(extra, "password", "ORBIT_PASSWORD", "")),
+        session_cookie=str(extra_or_secret(extra, "session_cookie", "ORBIT_SESSION_COOKIE", "")),
+        cookie_name=str(
+            extra_or_secret(extra, "session_cookie_name", "ORBIT_SESSION_COOKIE_NAME", "")
+        ),
+    )
 
 
 # ── Adapter ─────────────────────────────────────────────────────────────────
@@ -510,9 +486,6 @@ class OrbitAdapter(BasePlatformAdapter):
         self.email = str(extra_or_secret(extra, "email", "ORBIT_EMAIL", "")).strip()
         self.password = str(extra_or_secret(extra, "password", "ORBIT_PASSWORD", ""))
         self.session_cookie = str(extra_or_secret(extra, "session_cookie", "ORBIT_SESSION_COOKIE", ""))
-        self.session_cookie_name = str(
-            extra_or_secret(extra, "session_cookie_name", "ORBIT_SESSION_COOKIE_NAME", "")
-        ).strip()
         self.poll_interval = _coerce_float(
             extra_or_secret(extra, "poll_interval", "ORBIT_POLL_INTERVAL", DEFAULT_POLL_INTERVAL),
             DEFAULT_POLL_INTERVAL,
@@ -534,18 +507,8 @@ class OrbitAdapter(BasePlatformAdapter):
         self.no_thread_channels = _csv_set(
             extra_or_secret(extra, "no_thread_channels", "ORBIT_NO_THREAD_CHANNELS", "")
         )
-        self.home_channel = str(
-            extra_or_secret(extra, "home_channel", "ORBIT_HOME_CHANNEL", "")
-        ).strip()
 
-        self.api = OrbitAPI(
-            self.base_url,
-            self.workspace_id,
-            email=self.email,
-            password=self.password,
-            session_cookie=self.session_cookie,
-            cookie_name=self.session_cookie_name,
-        )
+        self.api = _api_from_extra(extra, self.base_url, self.workspace_id)
 
         self._self_id = ""
         self._self_name = ""
@@ -669,8 +632,6 @@ class OrbitAdapter(BasePlatformAdapter):
                 for uid in conversation.get("member_ids") or []
                 if str(uid) != self._self_id
             ]
-            if len(others) == 1:
-                return f"DM with {others[0]}"
             if others:
                 return "DM with " + ", ".join(others)
             if conversation.get("self_dm"):
@@ -721,17 +682,10 @@ class OrbitAdapter(BasePlatformAdapter):
                 )
             except OrbitAPIError as exc:
                 logger.warning("Orbit: send to %s failed: %s", chat_id, exc)
-                if sent:
-                    return SendResult(
-                        success=False,
-                        message_id=sent[-1],
-                        continuation_message_ids=tuple(sent[:-1]),
-                        error=str(exc),
-                        error_kind=classify_send_error(None, str(exc)),
-                        retryable=exc.status in (None, 429) or (exc.status or 0) >= 500,
-                    )
                 return SendResult(
                     success=False,
+                    message_id=sent[-1] if sent else None,
+                    continuation_message_ids=tuple(sent[:-1]),
                     error=str(exc),
                     error_kind=classify_send_error(None, str(exc)),
                     retryable=exc.status in (None, 429) or (exc.status or 0) >= 500,
@@ -857,8 +811,6 @@ class OrbitAdapter(BasePlatformAdapter):
                 await self._poll_once()
                 failures = 0
                 await asyncio.sleep(self.poll_interval)
-            except asyncio.CancelledError:
-                raise
             except OrbitAPIError as exc:
                 failures += 1
                 logger.warning("Orbit: poll failed (%s), retrying", exc)
@@ -1168,8 +1120,6 @@ class OrbitAdapter(BasePlatformAdapter):
     @staticmethod
     def _strip_alias(text: str, alias: str) -> str | None:
         """Strip ``@alias`` / ``alias:`` from the start; None when it is not there."""
-        if not alias:
-            return None
         pattern = re.compile(
             rf"^\s*(?:@|\b){re.escape(alias)}\b\s*[:,]?\s*", re.IGNORECASE
         )
@@ -1196,8 +1146,6 @@ class OrbitAdapter(BasePlatformAdapter):
                 logger.info("Orbit: live socket connected (after=%s)", self._live_seq)
                 async for raw in self._ws:
                     await self._handle_live_frame(raw)
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:  # noqa: BLE001 - reconnect on any socket error
                 logger.info("Orbit: live socket closed (%s); polling continues", exc)
             finally:
@@ -1291,11 +1239,6 @@ def validate_config(config) -> bool:
     return bool(cookie or (email and password))
 
 
-def is_connected(config) -> bool:
-    """``hermes gateway status`` / setup UI: fully configured (env or config.yaml)."""
-    return validate_config(config)
-
-
 def _env_enablement() -> dict | None:
     """Seed ``PlatformConfig.extra`` from env before the adapter is constructed."""
     base_url = str(get_scoped_secret("ORBIT_BASE_URL", "") or "").strip()
@@ -1355,14 +1298,7 @@ async def _standalone_send(
     extra, base_url, workspace_id = _cfg(pconfig)
     if not (base_url and workspace_id):
         return send_error("Orbit standalone send: ORBIT_BASE_URL and ORBIT_WORKSPACE_ID must be set")
-    api = OrbitAPI(
-        base_url,
-        workspace_id,
-        email=str(extra_or_secret(extra, "email", "ORBIT_EMAIL", "")).strip(),
-        password=str(extra_or_secret(extra, "password", "ORBIT_PASSWORD", "")),
-        session_cookie=str(extra_or_secret(extra, "session_cookie", "ORBIT_SESSION_COOKIE", "")),
-        cookie_name=str(extra_or_secret(extra, "session_cookie_name", "ORBIT_SESSION_COOKIE_NAME", "")),
-    )
+    api = _api_from_extra(extra, base_url, workspace_id)
     try:
         await api.login()
         chunks = BasePlatformAdapter.truncate_message(
@@ -1401,7 +1337,7 @@ def register(ctx):
         adapter_factory=OrbitAdapter,
         check_fn=check_requirements,
         validate_config=validate_config,
-        is_connected=is_connected,
+        is_connected=validate_config,
         required_env=["ORBIT_BASE_URL", "ORBIT_WORKSPACE_ID"],
         install_hint="No extra packages needed (httpx ships with Hermes)",
         env_enablement_fn=_env_enablement,
